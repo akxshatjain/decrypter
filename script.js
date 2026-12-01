@@ -4,9 +4,6 @@
    ========================================================== */
 
 // Original encryption parameters — preserved.
-const AES_KEY_B64 = "kw63Ew8vpM3RpFVDKRetIXGCYPuhia9hjROytJSyAy0=";
-const AES_IV_B64 = "MTIzNDU2Nzg5MDEyMzQ1Ng==";
-
 // DOM Elements
 const payloadInput = document.getElementById("payload");
 const charCount = document.getElementById("charCount");
@@ -95,6 +92,10 @@ function updateInputStats() {
         return;
     }
 
+    if (count > 100000) {
+        inputHint.textContent = "Large input — format detected during processing";
+        return;
+    }
     try {
         JSON.parse(value);
 
@@ -111,138 +112,6 @@ function updateInputStats() {
 // AES KEY AND IV
 // ==========================================================
 
-function getAESParameters() {
-    if (typeof CryptoJS === "undefined") {
-        throw new Error(
-            "CryptoJS is not loaded. Check your CryptoJS CDN script."
-        );
-    }
-
-    const key = CryptoJS.enc.Base64.parse(AES_KEY_B64);
-    const iv = CryptoJS.enc.Base64.parse(AES_IV_B64);
-
-    if (key.sigBytes !== 32) {
-        throw new Error("AES key must be 256 bits (32 bytes).");
-    }
-
-    if (iv.sigBytes !== 16) {
-        throw new Error("AES-CBC IV must be 128 bits (16 bytes).");
-    }
-
-    return { key, iv };
-}
-
-// ==========================================================
-// ENCRYPTION
-// ==========================================================
-
-function encryptPayload(jsonString) {
-    const { key, iv } = getAESParameters();
-
-    const encrypted = CryptoJS.AES.encrypt(
-        CryptoJS.enc.Utf8.parse(jsonString),
-        key,
-        {
-            iv: iv,
-            mode: CryptoJS.mode.CBC,
-            padding: CryptoJS.pad.Pkcs7
-        }
-    );
-
-    const base64Ciphertext =
-        encrypted.ciphertext.toString(CryptoJS.enc.Base64);
-
-    // Preserve the original URL-encoded Base64 format.
-    return encodeURIComponent(base64Ciphertext);
-}
-
-// ==========================================================
-// CIPHERTEXT NORMALIZATION
-// ==========================================================
-
-function normalizeCiphertext(input) {
-    let value = input.trim();
-
-    // Support URL-encoded Base64.
-    if (value.includes("%")) {
-        try {
-            value = decodeURIComponent(value);
-        } catch {
-            throw new Error("Invalid URL-encoded ciphertext.");
-        }
-    }
-
-    // Remove whitespace and line breaks.
-    return value.replace(/\s+/g, "");
-}
-
-// ==========================================================
-// DECRYPTION
-// ==========================================================
-
-function decryptCiphertext(input) {
-    const { key, iv } = getAESParameters();
-
-    const base64 = normalizeCiphertext(input);
-
-    if (!base64) {
-        throw new Error("Please enter encrypted ciphertext.");
-    }
-
-    // Validate Base64 characters.
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
-        throw new Error(
-            "Invalid ciphertext. Expected Base64 or URL-encoded Base64."
-        );
-    }
-
-    const ciphertext = CryptoJS.enc.Base64.parse(base64);
-
-    if (!ciphertext.sigBytes || ciphertext.sigBytes % 16 !== 0) {
-        throw new Error(
-            "Invalid AES ciphertext length. Check the input."
-        );
-    }
-
-    const decrypted = CryptoJS.AES.decrypt(
-        { ciphertext: ciphertext },
-        key,
-        {
-            iv: iv,
-            mode: CryptoJS.mode.CBC,
-            padding: CryptoJS.pad.Pkcs7
-        }
-    );
-
-    let plaintext;
-
-    try {
-        plaintext = decrypted.toString(CryptoJS.enc.Utf8);
-    } catch {
-        throw new Error(
-            "Decryption failed. Check the AES key and IV."
-        );
-    }
-
-    if (!plaintext) {
-        throw new Error(
-            "Unable to decrypt. The key, IV or ciphertext may be incorrect."
-        );
-    }
-
-    try {
-        return JSON.parse(plaintext);
-    } catch {
-        throw new Error(
-            "Decryption completed, but the decrypted content is not valid JSON."
-        );
-    }
-}
-
-// ==========================================================
-// HTML ESCAPING AND JSON HIGHLIGHTING
-// ==========================================================
-
 function escapeHtml(value) {
     return String(value)
         .replace(/&/g, "&amp;")
@@ -253,18 +122,18 @@ function escapeHtml(value) {
 }
 
 function highlightJson(json) {
-    const escaped = escapeHtml(json);
+    const escaped = json;
 
     return escaped.replace(
         /("(?:\\.|[^"\\])*"(?=\s*:))|("(?:\\.|[^"\\])*")|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\],:]/g,
 
         (match, key, stringValue, booleanOrNull) => {
             if (key) {
-                return `<span class="json-key">${key}</span>`;
+                return `<span class="json-key">${escapeHtml(key)}</span>`;
             }
 
             if (stringValue) {
-                return `<span class="json-string">${stringValue}</span>`;
+                return `<span class="json-string">${escapeHtml(stringValue)}</span>`;
             }
 
             if (booleanOrNull === "true" ||
@@ -289,31 +158,68 @@ function highlightJson(json) {
 // LINE GUTTER
 // ==========================================================
 
-function updateLineNumbers(text) {
-    if (!lineGutter) return;
-
-    const lines = text.split("\n");
-
-    lineGutter.innerHTML = lines
-        .map((_, index) =>
-            `<span class="gutter-line">${index + 1}</span>`
-        )
-        .join("");
+let viewOffsets = new Uint32Array(), frame = 0, searchPosition = 0, searchPending = false;
+const rowHeight = 22;
+const searchInput = document.getElementById('outputSearch');
+const lineInput = document.getElementById('outputLine');
+const navStatus = document.getElementById('navStatus');
+const nav = document.getElementById('outputNav');
+function resetView() {
+    viewOffsets = new Uint32Array(); outputCode.replaceChildren(); lineGutter.replaceChildren();
+    nav.hidden = true; searchPosition = 0; searchPending = false; navStatus.textContent = '';
 }
+function renderWindow() {
+    frame = 0;
+    if (!viewOffsets.length) return;
+    const first = Math.max(0, Math.floor(outputPre.scrollTop / rowHeight)-8);
+    const end = Math.min(viewOffsets.length, first + Math.ceil(outputPre.clientHeight / rowHeight)+18);
+    const top = first*rowHeight;
+    outputCode.style.transform = `translateY(${top}px)`;
+    const fragment = document.createDocumentFragment();
+    for(let i=first;i<end;i++) {
+        const row = document.createElement('div'); row.className='virtual-row';
+        const number = document.createElement('span'); number.className='virtual-number'; number.textContent=i+1;
+        const content = document.createElement('span'); content.className='virtual-content';
+        const text = rawOutput.slice(viewOffsets[i],viewOffsets[i+1] ?? rawOutput.length).replace(/\n$/, '');
+        if(lastOperation==='decrypt' && text.length<2000) content.innerHTML=highlightJson(text);
+        else content.textContent=text;
+        row.append(number,content); fragment.append(row);
+    }
+    outputCode.replaceChildren(fragment);
+}
+function scheduleWindow() { if(!frame) frame=requestAnimationFrame(renderWindow); }
+function initView(result) {
+    viewOffsets=result.offsets; searchPosition=0; searchPending=false; navStatus.textContent='';
+    nav.hidden=false; lineInput.max=viewOffsets.length;
+    lineInput.placeholder='Row 1–'+viewOffsets.length;
+    lineGutter.style.height=(viewOffsets.length*rowHeight)+'px';
+    outputPre.scrollTop=0; outputPre.scrollLeft=0; scheduleWindow();
+}
+function goRow(row) {
+    if(!viewOffsets.length) return;
+    row=Math.max(0,Math.min(viewOffsets.length-1,row));
+    outputPre.scrollTop=row*rowHeight; scheduleWindow();
+    navStatus.textContent='Row '+(row+1).toLocaleString();
+}
+document.getElementById('goLine').onclick=()=>{if(!busy && Number.isInteger(lineInput.valueAsNumber)) goRow(lineInput.valueAsNumber-1);};
+document.getElementById('findOutput').onclick=()=>{
+    if(busy || searchPending || !worker || !searchInput.value) return;
+    searchPending=true; worker.postMessage({action:'search',query:searchInput.value,start:searchPosition});
+};
+searchInput.addEventListener('input',()=>{searchPosition=0;});
+searchInput.addEventListener('keydown',e=>{if(e.key==='Enter') document.getElementById('findOutput').click();});
+lineInput.addEventListener('keydown',e=>{if(e.key==='Enter') document.getElementById('goLine').click();});
+new ResizeObserver(scheduleWindow).observe(outputPre);
 
 // ==========================================================
 // OUTPUT RENDERING — DECRYPTED JSON
 // ==========================================================
 
-function renderDecryptedOutput(jsonString) {
+function renderDecryptedOutput(jsonString, result) {
     rawOutput = jsonString;
     lastOperation = "decrypt";
 
-    if (outputCode) {
-        outputCode.innerHTML = highlightJson(jsonString);
-    }
-
-    updateLineNumbers(jsonString);
+    initView(result);
 
     if (emptyState) emptyState.style.display = "none";
     if (errorBanner) errorBanner.style.display = "none";
@@ -328,12 +234,12 @@ function renderDecryptedOutput(jsonString) {
         outputTag.className = "badge badge-success";
     }
 
-    const lines = jsonString.split("\n").length;
-    const size = (new Blob([jsonString]).size / 1024).toFixed(2);
+    const lines = result.lines;
+    const size = (result.size / 1024).toFixed(2);
 
     if (outputMeta) {
         outputMeta.textContent =
-            `${lines} lines · ${size} KB · Valid JSON`;
+            `${lines.toLocaleString()} lines · ${size} KB · Valid JSON · Full output`;
     }
 
     if (outputFormatTag) {
@@ -346,7 +252,7 @@ function renderDecryptedOutput(jsonString) {
 
     if (formatBtn) {
         const span = formatBtn.querySelector("span");
-        if (span) span.textContent = "Minify";
+        if (span) span.textContent = isMinified ? "Prettify" : "Minify";
     }
 }
 
@@ -354,19 +260,14 @@ function renderDecryptedOutput(jsonString) {
 // OUTPUT RENDERING — ENCRYPTED TEXT
 // ==========================================================
 
-function renderEncryptedOutput(ciphertext) {
+function renderEncryptedOutput(ciphertext, result) {
     rawOutput = ciphertext;
     lastOperation = "encrypt";
 
     parsedJsonObject = null;
     isMinified = false;
 
-    if (outputCode) {
-        // Use textContent for ciphertext, not HTML.
-        outputCode.textContent = ciphertext;
-    }
-
-    updateLineNumbers(ciphertext);
+    initView(result);
 
     if (emptyState) emptyState.style.display = "none";
     if (errorBanner) errorBanner.style.display = "none";
@@ -381,11 +282,11 @@ function renderEncryptedOutput(ciphertext) {
         outputTag.className = "badge badge-success";
     }
 
-    const size = (new Blob([ciphertext]).size / 1024).toFixed(2);
+    const size = (result.size / 1024).toFixed(2);
 
     if (outputMeta) {
         outputMeta.textContent =
-            `Encrypted successfully · ${size} KB`;
+            `Encrypted successfully · ${size} KB · Full output`;
     }
 
     if (outputFormatTag) {
@@ -404,6 +305,7 @@ function renderEncryptedOutput(ciphertext) {
 // ==========================================================
 
 function resetOutput() {
+    resetView();
     rawOutput = "";
     parsedJsonObject = null;
     lastOperation = "";
@@ -438,6 +340,7 @@ function resetOutput() {
 // ==========================================================
 
 function showError(message) {
+    resetView();
     rawOutput = "";
     parsedJsonObject = null;
     lastOperation = "";
@@ -470,142 +373,51 @@ function showError(message) {
 // AUTOMATIC ENCRYPT / DECRYPT PROCESSOR
 // ==========================================================
 
-async function processPayload() {
-    if (!payloadInput) return;
-
-    const input = payloadInput.value.trim();
-
-    if (!input) {
-        showToast("Please enter JSON or encrypted ciphertext.", "error");
-        payloadInput.focus();
-        return;
-    }
-
-    if (typeof CryptoJS === "undefined") {
-        showError("CryptoJS library is not loaded. Check your internet connection and CDN script.");
-        return;
-    }
-
-    const originalButtonContent = decryptBtn
-        ? decryptBtn.innerHTML
-        : "";
-
-    if (decryptBtn) {
-        decryptBtn.disabled = true;
-
-        decryptBtn.innerHTML = `
-            <svg width="15" height="15"
-                 viewBox="0 0 24 24"
-                 fill="none"
-                 stroke="currentColor"
-                 stroke-width="2"
-                 style="animation: spin 1s linear infinite;">
-                <path d="M21 12a9 9 0 1 1-6.219-8.56"></path>
-            </svg>
-            <span>Processing...</span>
-        `;
-    }
-
-    const startTime = performance.now();
-
-    try {
-        let parsedInput;
-        let isJson = false;
-
-        // First, check whether the input is valid JSON.
-        try {
-            parsedInput = JSON.parse(input);
-            isJson = true;
-        } catch {
-            isJson = false;
-        }
-
-        // CASE 1: JSON input — encrypt it.
-        if (isJson) {
-            const jsonString = JSON.stringify(parsedInput);
-            const encrypted = encryptPayload(jsonString);
-
-            renderEncryptedOutput(encrypted);
-
-            const elapsed = Math.round(
-                performance.now() - startTime
-            );
-
-            showToast(
-                `Encryption completed in ${elapsed}ms`,
-                "success"
-            );
-
-            return;
-        }
-
-        // CASE 2: Non-JSON input — decrypt it.
-        const decryptedObject = decryptCiphertext(input);
-
-        parsedJsonObject = decryptedObject;
-        isMinified = false;
-
-        const formattedJson = JSON.stringify(
-            decryptedObject,
-            null,
-            2
-        );
-
-        renderDecryptedOutput(formattedJson);
-
-        const elapsed = Math.round(
-            performance.now() - startTime
-        );
-
-        showToast(
-            `Decryption completed in ${elapsed}ms`,
-            "success"
-        );
-
-    } catch (error) {
-        console.error("AES processing error:", error);
-
-        showError(
-            error && error.message
-                ? error.message
-                : "Unable to process the input. Please check your data and AES configuration."
-        );
-
-    } finally {
-        if (decryptBtn) {
-            decryptBtn.disabled = false;
-            decryptBtn.innerHTML = originalButtonContent;
-        }
-    }
+let worker = null;
+let busy = false;
+const originalButtonContent = decryptBtn.innerHTML;
+function setBusy(value) {
+    busy = value;
+    decryptBtn.disabled = value;
+    decryptBtn.innerHTML = value ? '<span>Processing… (Clear to cancel)</span>' : originalButtonContent;
+    formatBtn.disabled = value || lastOperation !== 'decrypt';
+    copyBtn.disabled = value || !rawOutput;
+    downloadBtn.disabled = value || !rawOutput;
 }
-
-// ==========================================================
-// JSON PRETTIFY / MINIFY
-// ==========================================================
-
+function stopWorker() {
+    if (worker) worker.terminate();
+    worker = null;
+    setBusy(false);
+}
+function runJob(data) {
+    if (busy || searchPending) return;
+    setBusy(true);
+    const start = performance.now();
+    try {
+        if (!worker) worker = new Worker('aes-worker.js');
+        worker.onmessage = ({data: result}) => {
+            if (result.search) { searchPending=false; if(result.pos<0) navStatus.textContent="Not found"; else { searchPosition=result.pos+1; goRow(result.row); } return; }
+            if (result.error) { stopWorker(); showError(result.error); return; }
+            if (result.operation === 'encrypt') renderEncryptedOutput(result.output, result);
+            else renderDecryptedOutput(result.output, result);
+            setBusy(false);
+            showToast(`Completed in ${Math.round(performance.now()-start)}ms`, 'success');
+        };
+        worker.onerror = event => { stopWorker(); showError(event.message || 'Worker failed. Serve the app over localhost or HTTPS.'); };
+        worker.postMessage(data);
+    } catch(error) { stopWorker(); showError(error.message); }
+}
+function processPayload() {
+    if (busy) return;
+    const input = payloadInput.value;
+    if (!input.trim()) { showToast('Please enter JSON or encrypted ciphertext.', 'error'); return; }
+    isMinified = false;
+    runJob({action:'process',input});
+}
 function togglePrettify() {
-    if (lastOperation !== "decrypt" ||
-        parsedJsonObject === null) {
-        return;
-    }
-
+    if (busy || searchPending || lastOperation !== 'decrypt') return;
     isMinified = !isMinified;
-
-    const jsonString = isMinified
-        ? JSON.stringify(parsedJsonObject)
-        : JSON.stringify(parsedJsonObject, null, 2);
-
-    renderDecryptedOutput(jsonString);
-
-    if (formatBtn) {
-        const span = formatBtn.querySelector("span");
-
-        if (span) {
-            span.textContent = isMinified
-                ? "Prettify"
-                : "Minify";
-        }
-    }
+    runJob({action:'format',minified:isMinified});
 }
 
 // ==========================================================
@@ -713,6 +525,9 @@ function downloadOutput() {
 // ==========================================================
 
 function clearWorkspace() {
+    stopWorker();
+    outputCode.textContent = "";
+    lineGutter.textContent = "";
     if (payloadInput) {
         payloadInput.value = "";
     }
@@ -807,6 +622,10 @@ function updateModalStats() {
         return;
     }
 
+    if (count > 100000) {
+        modalFormatBadge.textContent = "Large input — auto detect";
+        return;
+    }
     try {
         JSON.parse(value);
 
@@ -1112,7 +931,7 @@ document.addEventListener("keydown", event => {
 // Synchronize output gutter scrolling.
 if (outputPre && lineGutter) {
     outputPre.addEventListener("scroll", () => {
-        lineGutter.scrollTop = outputPre.scrollTop;
+        scheduleWindow();
     });
 }
 
